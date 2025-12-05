@@ -11,8 +11,13 @@ import {
 } from "./github.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { createMcpExpressApp } from "@modelcontextprotocol/sdk/server/express.js";
 import type { RequestHandlerExtra } from "@modelcontextprotocol/sdk/shared/protocol.js";
 import type { ServerRequest, ServerNotification } from "@modelcontextprotocol/sdk/types.js";
+import { createServer } from "http";
+import { randomUUID } from "crypto";
+import type { Request, Response } from "express";
 
 dotenv.config();
 
@@ -234,8 +239,66 @@ server.registerTool(
   }
 );
 
-const transport = new StdioServerTransport();
-await server.connect(transport);
+// Support both stdio (default) and HTTP transport modes
+const transportMode = process.env.MCP_TRANSPORT || "stdio";
+const port = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
+const host = process.env.HOST || "0.0.0.0";
+
+if (transportMode === "http") {
+  // HTTP mode for remote clients
+  const app = createMcpExpressApp({ 
+    host, 
+    allowedHosts: process.env.ALLOWED_HOSTS?.split(",").filter(Boolean) 
+  });
+  
+  // Store active transports by session ID
+  const transports = new Map<string, StreamableHTTPServerTransport>();
+  
+  app.all("/mcp", async (req: Request, res: Response) => {
+    const sessionId = req.headers["x-mcp-session-id"] as string | undefined;
+    
+    // For GET requests (SSE stream initialization)
+    if (req.method === "GET") {
+      const transport = new StreamableHTTPServerTransport({
+        sessionIdGenerator: () => sessionId || randomUUID(),
+      });
+      
+      // Generate session ID if not provided
+      const newSessionId = transport.sessionId || randomUUID();
+      if (newSessionId) {
+        transports.set(newSessionId, transport);
+      }
+      
+      await server.connect(transport);
+      await transport.handleRequest(req as any, res as any);
+    } 
+    // For POST requests (sending messages)
+    else if (req.method === "POST") {
+      if (!sessionId) {
+        res.status(400).json({ error: "x-mcp-session-id header required" });
+        return;
+      }
+      
+      const transport = transports.get(sessionId);
+      if (!transport) {
+        res.status(404).json({ error: "Session not found" });
+        return;
+      }
+      
+      await transport.handleRequest(req as any, res as any, req.body);
+    }
+  });
+  
+  const httpServer = createServer(app);
+  httpServer.listen(port, host, () => {
+    console.log(`MCP server listening on http://${host}:${port}/mcp`);
+    console.log(`Set MCP_TRANSPORT=http to enable HTTP mode`);
+  });
+} else {
+  // Stdio mode (default) for local clients
+  const transport = new StdioServerTransport();
+  await server.connect(transport);
+}
 
 process.on("unhandledRejection", (err) => {
   console.error("[unhandledRejection]", err);
